@@ -39,6 +39,7 @@ def parse_args():
     parser.add_argument("--avg", help="score_results.py smoothing window, s")
     parser.add_argument("--threshold", help="score_results.py detection threshold")
     parser.add_argument("--suppress", help="score_results.py suppression time, s")
+    parser.add_argument("--close", help="score_results.py close keyword time, s (default: --suppress; 0: score all)")
     parser.add_argument("--no-sweep", action="store_true", help="skip the threshold sweep table")
     parser.add_argument("--no-view", action="store_true", help="don't open the viewer")
     return parser.parse_args()
@@ -60,7 +61,8 @@ def main():
 
     if truth_path.exists():
         score_args = ["-r", str(results_path), "-t", str(truth_path)]
-        for flag, value in (("--avg", args.avg), ("--threshold", args.threshold), ("--suppress", args.suppress)):
+        for flag, value in (("--avg", args.avg), ("--threshold", args.threshold), ("--suppress", args.suppress),
+                            ("--close", args.close)):
             if value:
                 score_args += [flag, value]
         if not args.no_sweep:

@@ -12,3 +12,8 @@
 
 # AMI download page's wget script (input to download_ami.py, expires on the server)
 *.wget.sh
+
+# Which model's per-window results are in a split dir (snapshot_eval.py), and reels built by hand
+# from them (public_reel.py; snapshots log theirs to MLflow)
+results_model.json
+reels/

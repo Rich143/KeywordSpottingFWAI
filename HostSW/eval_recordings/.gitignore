@@ -6,3 +6,6 @@
 # Audacity temp files while a project is open (merged into .aup4 on close)
 *.aup4-shm
 *.aup4-wal
+
+# Which model's per-window results are here (snapshot_eval.py)
+results_model.json

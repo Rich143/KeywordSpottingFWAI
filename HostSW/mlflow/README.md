@@ -25,6 +25,12 @@ mlflow ui --backend-store-uri sqlite:///mlflow/mlflow.db
 Then open http://127.0.0.1:5000. Experiment `kws`; tick runs and click Compare for side-by-side
 params/metrics.
 
+Runs only compare like for like when they were scored on the same data with the same metric names.
+When the eval sets change (v11 added public clips to val), an older model gets a `run_type = rescore`
+run: **`v10 rescored`** is v10 scored on exactly v11's val clips and val recordings, with v10's training
+params and v11's metric names. Compare it with `v11`, not the original `v10` run (whose `*_test_*`
+and `board_*` metrics are on other data). Its description says what's in it and what isn't.
+
 ## Committing (backup)
 
 1. Make sure the notebook's `mlflow.end_run()` cell has run (Run All does it) and stop `mlflow ui`,
@@ -39,8 +45,9 @@ params/metrics.
 3. Commit `HostSW/mlflow/` in the same commit as the new `tflite_models/kws_<ver>_*` files and the
    updated `eval_history.csv` files of `eval_recordings/val/` and `eval_recordings_public/val/`.
 
-`mlflow.db` is binary, so LFS keeps a full copy of it per commit (around 1 MB; the artifacts add
-about 1-2 MB per run). Git can't merge it either, so only commit runs from one branch (`main`).
+`mlflow.db` is binary, so LFS keeps a full copy of it per commit (around 2.5 MB). The artifacts add
+about 1-2 MB per run, plus about 10 MB for the public val listening reel (`reel/`, from v10 rescored /
+v11 on). Git can't merge it either, so only commit runs from one branch (`main`).
 
 ## Restoring on another machine / path
 

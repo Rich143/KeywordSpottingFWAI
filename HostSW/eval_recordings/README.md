@@ -108,7 +108,12 @@ that comparison, and this set's recall on your own mic alongside them.
 To leave a recording out (for example a broken one), add its filename or a glob to
 `<split>/eval_ignore.txt`, one per line.
 
-Detection settings (`--avg`, `--threshold`, `--suppress`) are stored with each row. Compare versions
+A keyword starting less than the suppression time (`--close`, default `--suppress`) after the start
+of the last scored one isn't scored: the device can detect only one of the two. Only the first
+counts, and a detection on the second isn't a false accept. Rows have `close_keyword_s` and
+`close_keywords` (how many were left out); rows from before 2026-11-28 scored every keyword.
+
+Detection settings (`--avg`, `--threshold`, `--suppress`, `--close`) are stored with each row. Compare versions
 at the same settings, and on the same set of recordings, since adding recordings changes the
 numbers. Re-running a version with the same settings is refused unless `--replace`.
 

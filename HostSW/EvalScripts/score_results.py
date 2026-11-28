@@ -14,17 +14,30 @@ Detection (detect(), deliberately simple, to be improved later):
   - the detection time is the end of the newest window: when the device would
     actually have heard that audio
 
-Matching a detection at time t, label L, against truth spans (start, end):
+Close keywords (close_keywords()): a keyword starting less than --close seconds
+(default: the suppression time) after the start of the last scored keyword isn't
+scored: its span is matched as an 'ignore' span. Suppression lets one detection
+through per --suppress seconds, so of two keywords that close together
+("backward and forward", "stop stop") the second usually can't be detected, and
+that shouldn't count against the model. Only the first is scored: missing it is
+a miss even if the second was detected. The anchor is the last scored keyword,
+as the last detection is for suppression, so of "stop" said three times 1 s
+apart the third is scored again. --close 0 scores every keyword.
+
+Matching a detection at time t, label L, against truth spans (start, end), in
+this order:
   hit           first L detection with start <= t <= end + tolerance
                 (the window must reach the word, and the word must still be in
                 the window, plus the averaging lag; default tolerance 1 s + avg)
+  ignored       matches an 'ignore' span (cut-off keyword, cough, TV..., or a
+                close keyword), even if it also matches an already-hit L span
   duplicate     a further L detection matching an already-hit span
-  ignored       matches an 'ignore' span (cut-off keyword, cough, TV...)
   substitution  matches a span of a different keyword
   false_accept  matches nothing
 Duplicates, substitutions and false accepts all count as false accepts.
-Negative time = audio duration minus the keyword and 'ignore' spans. Truth
-labels 'other' / '_background_noise_' (make_test_wav.py) are negative audio.
+Negative time = audio duration minus the keyword and 'ignore' spans (close
+keywords included). Truth labels 'other' / '_background_noise_'
+(make_test_wav.py) are negative audio.
 
 For a threshold sweep over many recordings, smooth() runs once per recording and fire() once per
 threshold. keyword_curve() gives each keyword's hits and false accepts over a sweep, charging a
@@ -34,13 +47,14 @@ Usage:
     python EvalScripts/score_results.py -r eval_01_speech.csv                 # truth: eval_01_speech_truth.csv
     python EvalScripts/score_results.py -r eval_01_speech.csv --sweep
     python EvalScripts/score_results.py -r eval_01_speech.csv --avg 1.0 --threshold 0.6 --suppress 1.5
+    python EvalScripts/score_results.py -r eval_01_speech.csv --close 0        # score every keyword
 """
 
 import argparse
 import csv
 import pathlib
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -97,6 +111,21 @@ def load_truth(path):
     return sorted(keyword_spans), sorted(ignore_spans)
 
 
+def close_keywords(keyword_spans, close_s):
+    """Splits keyword spans into (scored, close), each in time order. A span starting less than
+    close_s after the start of the last scored span is close: not scored, but matched as an
+    'ignore' span (see the module docstring). close_s 0 scores every span."""
+    scored, close = [], []
+    last_start = -np.inf
+    for span in sorted(keyword_spans):
+        if span[0] - last_start < close_s:
+            close.append(span)
+        else:
+            scored.append(span)
+            last_start = span[0]
+    return scored, close
+
+
 def smooth(labels, end_s, probs, avg_s):
     """Causal moving average of the softmax vectors. Returns (times, classes, p) of the windows
     whose top averaged class is a keyword: all that fire() needs, at any threshold."""
@@ -150,10 +179,12 @@ def match(detections, keyword_spans, ignore_spans, tolerance_s):
         if unhit:
             hit[unhit[0]] = True
             d.outcome = "hit"
+        elif any(matches(d.time_s, s) for s in ignore_spans):
+            # Before duplicate: a second "stop" said just after the first (a close keyword) is
+            # also in reach of the first one's span, but it's a real word, not a false accept
+            d.outcome = "ignored"
         elif same:
             d.outcome = "duplicate"
-        elif any(matches(d.time_s, s) for s in ignore_spans):
-            d.outcome = "ignored"
         elif any(matches(d.time_s, s) for s in keyword_spans):
             d.outcome = "substitution"
         else:
@@ -191,18 +222,25 @@ def score(detections, keyword_spans, ignore_spans, tolerance_s, duration_s):
 
 @dataclass
 class Recording:
-    """A scored recording, ready to detect on at any threshold."""
+    """A scored recording, ready to detect on at any threshold. keyword_spans are the scored ones;
+    close keywords (close_keywords()) are in close_spans, and in ignore_spans with their keyword
+    label, which is how they're matched."""
     labels: list
     smoothed: tuple
     keyword_spans: list
     ignore_spans: list
     duration_s: float
+    close_spans: list = field(default_factory=list)
 
 
-def load_recording(results_path, truth_path, avg_s):
+def load_recording(results_path, truth_path, avg_s, close_s=0.0):
+    """close_s: keywords this close after the last scored one aren't scored (close_keywords()).
+    The default, 0, scores every keyword: pass the suppression time to score as snapshot_eval.py does."""
     labels, _, end_s, probs = load_results(results_path)
     keyword_spans, ignore_spans = load_truth(truth_path)
-    return Recording(labels, smooth(labels, end_s, probs, avg_s), keyword_spans, ignore_spans, float(end_s.max()))
+    keyword_spans, close = close_keywords(keyword_spans, close_s)
+    return Recording(labels, smooth(labels, end_s, probs, avg_s), keyword_spans, sorted(ignore_spans + close),
+                     float(end_s.max()), close)
 
 
 def keyword_counts(recordings, threshold, suppress_s, tolerance_s):
@@ -235,6 +273,10 @@ def parse_args():
     parser.add_argument("--threshold", type=float, default=0.7, help="averaged probability to fire (default: 0.7)")
     parser.add_argument("--suppress", type=float, default=1.5, help="seconds between detections (default: 1.5)")
     parser.add_argument(
+        "--close", type=float,
+        help="a keyword starting less than this long after the last scored one isn't scored (default: --suppress; 0: all)",
+    )
+    parser.add_argument(
         "--tolerance", type=float,
         help="seconds after a span's end a detection may still match it (default: 1.0 + avg)",
     )
@@ -249,12 +291,15 @@ def main():
     truth_path = pathlib.Path(args.truth) if args.truth else results_path.with_name(results_path.stem + "_truth.csv")
     output_path = pathlib.Path(args.output) if args.output else results_path.with_name(results_path.stem + "_detections.csv")
     tolerance_s = args.tolerance if args.tolerance is not None else WINDOW_LEN_S + args.avg
+    close_s = args.close if args.close is not None else args.suppress
 
     if not truth_path.exists():
         sys.exit(f"truth file {truth_path} not found (label the WAV and convert it, or pass -t)")
 
     labels, start_s, end_s, probs = load_results(results_path)
     keyword_spans, ignore_spans = load_truth(truth_path)
+    keyword_spans, close = close_keywords(keyword_spans, close_s)
+    ignore_spans = sorted(ignore_spans + close)
     duration_s = float(end_s.max())
 
     detections = detect(labels, end_s, probs, args.avg, args.threshold, args.suppress)
@@ -263,8 +308,10 @@ def main():
     )
 
     print(f"Results {results_path} ({len(probs)} windows, {duration_s:.1f}s), truth {truth_path}")
-    print(f"Settings: avg {args.avg}s, threshold {args.threshold}, suppress {args.suppress}s, tolerance {tolerance_s}s")
-    print(f"Keyword spans {len(keyword_spans)}, ignore spans {len(ignore_spans)}, negative audio {neg_min:.2f} min\n")
+    print(f"Settings: avg {args.avg}s, threshold {args.threshold}, suppress {args.suppress}s, tolerance {tolerance_s}s, "
+          f"close {close_s}s")
+    print(f"Keyword spans {len(keyword_spans)} scored, {len(close)} close ones not scored, "
+          f"ignore spans {len(ignore_spans) - len(close)}, negative audio {neg_min:.2f} min\n")
 
     print("Recall:")
     for kw in KEYWORDS:
@@ -283,6 +330,10 @@ def main():
     if misses:
         print("\nMissed keywords:")
         for start, end, label in misses:
+            print(f"  {start:7.2f} - {end:7.2f}s  {label}")
+    if close:
+        print(f"\nNot scored (within {close_s:g}s of the keyword before):")
+        for start, end, label in close:
             print(f"  {start:7.2f} - {end:7.2f}s  {label}")
     false = [d for d in detections if d.outcome in ("false_accept", "substitution", "duplicate")]
     if false:

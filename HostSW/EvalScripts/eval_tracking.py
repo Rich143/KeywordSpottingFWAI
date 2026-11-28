@@ -7,6 +7,9 @@ Run types (the `run_type` tag):
             from the notebook log into it.
   eval      a standalone snapshot_eval.py run, named "<version> <dataset>-<split> eval". It's
             nested under that version's training run (mlflow.parentRunId) when there is one.
+  rescore   an older model scored on a newer run's eval data under its metric names, so MLflow
+            Compare lines the two up ("v10 rescored": v10 on v11's val clips and recordings).
+            Top level; source_run_id / compared_run_id tags name the two runs.
 Training runs made before the tag existed have no run_type; they count as training.
 
 UI: cd HostSW && mlflow ui --backend-store-uri sqlite:///mlflow/mlflow.db

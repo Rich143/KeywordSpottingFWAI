@@ -16,6 +16,10 @@ For each <stem>.wav in the split dir that has labels:
   2. run_model_on_wav.py with the given model and stride  -> <stem>.csv
      (--jobs files at a time)
   3. score with score_results.py's detect() / score(), using the given settings
+Keywords said right after another one, starting less than close_keyword_s (default: the suppression
+time) after the start of the last scored keyword, aren't scored: suppression lets the device detect
+only one of them ("backward and forward", "stop stop"). They're matched as 'ignore' spans
+(score_results.close_keywords()); close_keywords counts them, and keyword_spans doesn't include them.
 Recordings listed in <split dir>/eval_ignore.txt are skipped: one WAV filename (or glob,
 e.g. eval_0[12]_*.wav) per line, '#' starts a comment.
 
@@ -38,6 +42,11 @@ together, fit in the budget. The row reports
                             public: the same threshold's false accepts on speech and on background
                             noise only, each over its own hours. The budget itself is on all of it
                             together, as the device hears it
+  recall_at_<b>fa_<src>, fa_per_hour_at_<b>fa_<src>, fa_events_at_<b>fa_<src>
+                            public: the same threshold per source (ls, ami, swc; the noise sources
+                            have no recall). Recall here is hits / keyword spans pooled over the
+                            keywords, like recall_<src>, not the mean of the keywords' recalls: a
+                            source can have too few spans of one keyword (AMI val: 3 'backward')
 The threshold is chosen on val only. A test split is scored at the threshold its dataset's val row
 chose for the same model, so score val first: nothing is tuned on test, and its false accept rate
 can come out above the budget. Only val has a sweep, so only val logs the curve.
@@ -57,7 +66,8 @@ added since a row was written are left empty.
 
 MLflow (eval_tracking.py), recorded in the row's mlflow_run_id and run_type columns:
   run_type training    from TrainModel.ipynb: mlflow_run_id = the training run. The model
-                       must be the one that run logged (int8_tflite_sha256 tag).
+                       must be the one that run logged (int8_tflite_sha256 tag). Into another
+                       existing run, its own run_type tag (e.g. rescore, eval_tracking.py)
   run_type standalone  run as a script: a new eval run, nested under the version's
                        training run.
 Metrics are named <dataset>_<split>_<metric> (board_val_recall, public_val_fa_per_hour,
@@ -66,7 +76,13 @@ Artifacts in reports/: the per-recording results, for val the detection curve
 (<prefix>_curve.csv, with speech / noise false accepts per threshold for public; <prefix>_curve.png), and
 the split's whole history as written, as MLflow tables (sortable and filterable in the run's
 Artifacts tab) in <prefix>_history/: one for the default threshold, one per source (public), one per
-false accept budget and one of run settings (history_tables()).
+false accept budget, one of run settings and, public, one per budget by source (history_tables()).
+Public val also gets a listening reel in reel/ (public_reel.py, about 10 MB): a few minutes of hits,
+misses, false accepts and quiet stretches from every source, at val's public_reel.REEL_BUDGET threshold.
+Play it with view_results.py --public <version>.
+
+The split dir's <stem>.csv per-window results are the last scored model's; results_model.json there
+says which (public_reel.py checks it before building a reel from them).
 
 Usage:
     python EvalScripts/snapshot_eval.py -v v10 -m tflite_models/kws_v10_int8_softmax.tflite
@@ -86,6 +102,7 @@ import csv
 import datetime
 import fnmatch
 import hashlib
+import json
 import os
 import pathlib
 import subprocess
@@ -94,6 +111,7 @@ import tempfile
 
 import audacity_labels_to_truth as labels_conv
 import eval_tracking
+import public_reel
 import score_results as sr
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
@@ -126,16 +144,17 @@ ALL_ROW = "ALL"
 RUN_TYPE_TRAINING = "training"     # history column values
 RUN_TYPE_STANDALONE = "standalone"
 
-# Columns that identify a snapshot: same values = same snapshot
-SNAPSHOT_KEY = ["model_version", "stride_s", "avg_s", "threshold", "suppress_s", "tolerance_s"]
-SETTINGS = ["stride_s", "avg_s", "threshold", "suppress_s", "tolerance_s"]
+# Columns that identify a snapshot: same values = same snapshot. Rows from before close_keyword_s
+# existed have it empty: they scored every keyword
+SNAPSHOT_KEY = ["model_version", "stride_s", "avg_s", "threshold", "suppress_s", "tolerance_s", "close_keyword_s"]
+SETTINGS = ["stride_s", "avg_s", "threshold", "suppress_s", "tolerance_s", "close_keyword_s"]
 
-# The board history's columns before mlflow_run_id / run_type were added
+# Every history's first columns (close_keyword_s / close_keywords added 2026-11-28)
 BASE_FIELDS = [
     "timestamp", "model_version", "model_path", "model_sha256",
-    "stride_s", "avg_s", "threshold", "suppress_s", "tolerance_s",
+    "stride_s", "avg_s", "threshold", "suppress_s", "tolerance_s", "close_keyword_s",
     "recording", "duration_min", "negative_min",
-    "keyword_spans", "hits", "recall",
+    "keyword_spans", "close_keywords", "hits", "recall",
 ] + [f"recall_{kw}" for kw in sr.KEYWORDS] + [
     "false_accepts", "substitutions", "duplicates", "ignored",
     "fa_per_min", "fa_per_hour", "notes",
@@ -151,7 +170,8 @@ def source_fields(src):
 
 
 def budget_fields(kinds=False):
-    """Recall-at-budget columns; kinds: also each budget's speech / noise false accepts (public)."""
+    """Recall-at-budget columns; kinds (public): also each budget's speech / noise false accepts, and
+    each source's recall and false accepts."""
     fields = []
     for budget in FA_BUDGETS:
         fields += [f"recall_at_{budget}fa", f"fa_per_hour_at_{budget}fa", f"threshold_at_{budget}fa",
@@ -161,6 +181,10 @@ def budget_fields(kinds=False):
         if kinds:
             for kind in KINDS:
                 fields += [f"fa_per_hour_at_{budget}fa_{kind}", f"fa_events_at_{budget}fa_{kind}"]
+            for src in PUBLIC_SOURCES:
+                if src in SPEECH_SOURCES:
+                    fields.append(f"recall_at_{budget}fa_{src}")
+                fields += [f"fa_per_hour_at_{budget}fa_{src}", f"fa_events_at_{budget}fa_{src}"]
     return fields
 
 
@@ -185,6 +209,16 @@ def kind_indices(recordings):
             if wav.name.split("_")[0] in sources:
                 out[kind].append(i)
     return {kind: idx for kind, idx in out.items() if idx}
+
+
+def source_indices(recordings):
+    """{source: [index into recordings]} of public recordings, by file name prefix."""
+    out = {src: [] for src in PUBLIC_SOURCES}
+    for i, wav in enumerate(recordings):
+        src = wav.name.split("_")[0]
+        if src in out:
+            out[src].append(i)
+    return {src: idx for src, idx in out.items() if idx}
 
 
 def sum_counts(counts):
@@ -274,6 +308,7 @@ def score_recording(recording, threshold, suppress_s, tolerance_s):
         "duration_min": duration_s / 60,
         "negative_min": neg_min,
         "keyword_spans": len(keyword_spans),
+        "close_keywords": len(recording.close_spans),
         "hits": sum(hit),
         "false_accepts": n_false,
     }
@@ -373,7 +408,7 @@ def choose_thresholds(curve, all_row):
 def val_thresholds(dataset, snapshot, fields):
     """The thresholds the val split chose for this model, as choose_thresholds() returns them."""
     path = DATASET_DIRS[dataset] / "val" / HISTORY_FILE_NAME
-    key = ["model_version", "model_sha256", "stride_s", "avg_s", "suppress_s", "tolerance_s"]
+    key = ["model_version", "model_sha256", "stride_s", "avg_s", "suppress_s", "tolerance_s", "close_keyword_s"]
     rows = [r for r in read_history(path, fields) if r["recording"] == ALL_ROW and all(r[k] == snapshot[k] for k in key)
             and any(r[f"threshold_at_{b}fa"] for b in FA_BUDGETS)]
     if not rows:
@@ -383,9 +418,11 @@ def val_thresholds(dataset, snapshot, fields):
     return {b: float(row[f"threshold_at_{b}fa"]) if row[f"threshold_at_{b}fa"] else None for b in FA_BUDGETS}
 
 
-def budget_columns(recordings, chosen, all_row, suppress_s, tolerance_s, kinds=None):
+def budget_columns(recordings, chosen, all_row, suppress_s, tolerance_s, kinds=None, source_idx=None):
     """The history columns for the chosen thresholds, scored at exactly those thresholds.
-    kinds ({kind: [recording index]}, public): also each kind's false accepts over its own hours."""
+    kinds ({kind: [recording index]}, public): also each kind's false accepts over its own hours.
+    source_idx ({source: [recording index]}, public): also each source's recall (hits / spans, pooled
+    over the keywords) and false accepts over its own hours."""
     hours = all_row["negative_min"] / 60
     columns = {f: "" for f in budget_fields(kinds is not None)}
     for budget in FA_BUDGETS:
@@ -398,6 +435,16 @@ def budget_columns(recordings, chosen, all_row, suppress_s, tolerance_s, kinds=N
             events = total_false_accepts(kind_counts)
             columns[f"fa_per_hour_at_{budget}fa_{kind}"] = events / kind_hours if kind_hours else ""
             columns[f"fa_events_at_{budget}fa_{kind}"] = events
+        for src, idx in (source_idx or {}).items():
+            src_counts = sr.keyword_counts([recordings[i] for i in idx], threshold, suppress_s, tolerance_s)
+            src_hours = all_row[f"negative_min_{src}"] / 60
+            events = total_false_accepts(src_counts)
+            columns[f"fa_per_hour_at_{budget}fa_{src}"] = events / src_hours if src_hours else ""
+            columns[f"fa_events_at_{budget}fa_{src}"] = events
+            if src in SPEECH_SOURCES:
+                spans = all_row[f"keyword_spans_{src}"]
+                hits = sum(c["hits"] for c in src_counts.values())
+                columns[f"recall_at_{budget}fa_{src}"] = hits / spans if spans else ""
         counts = sr.keyword_counts(recordings, threshold, suppress_s, tolerance_s)
         recall, events = mean_recall(counts, all_row), total_false_accepts(counts)
         columns[f"recall_at_{budget}fa"] = recall if recall is not None else ""
@@ -501,7 +548,8 @@ def log_to_mlflow(run_id, prefix, all_row, per_source, per_recording, settings, 
     import mlflow
     client = mlflow.MlflowClient()
     metrics = {f"{prefix}_{k}": all_row[k] for k in
-               ["recall", "fa_per_hour", "false_accepts", "substitutions", "negative_min", "keyword_spans"]}
+               ["recall", "fa_per_hour", "false_accepts", "substitutions", "negative_min", "keyword_spans",
+                "close_keywords"]}
     for kw in sr.KEYWORDS:
         metrics[f"{prefix}_recall_{kw}"] = all_row[f"recall_{kw}"]
     for src, row in per_source.items():
@@ -540,6 +588,25 @@ def log_to_mlflow(run_id, prefix, all_row, per_source, per_recording, settings, 
     return metrics
 
 
+def log_reel(run_id, version, snapshot, recordings, loaded, chosen, threshold, suppress_s, tolerance_s, avg_s,
+             close_keyword_s, eval_dir, split):
+    """Builds the public listening reel (public_reel.py) of a val snapshot, at the threshold val chose for
+    public_reel.REEL_BUDGET (the default threshold if the budget isn't reached), into the run's reel/.
+    Returns its info."""
+    import mlflow
+    budget = public_reel.REEL_BUDGET
+    reel_threshold, reel_budget = (chosen[budget], budget) if chosen.get(budget) is not None else (threshold, None)
+    manifests = [eval_dir / "manifest.csv", DATASET_DIRS["public"] / split / "manifest.csv"]
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        info = public_reel.make_reel(
+            recordings, loaded, tmp_dir, reel_threshold, suppress_s, tolerance_s, avg_s, stem=f"public_{split}_reel",
+            close_s=close_keyword_s, manifest_path=next((m for m in manifests if m.exists()), None),
+            info={"model_version": version, "model_path": snapshot["model_path"],
+                  "model_sha256": snapshot["model_sha256"], "split": split, "threshold_budget": reel_budget})
+        mlflow.MlflowClient().log_artifacts(run_id, tmp_dir, "reel")
+    return info
+
+
 def history_tables(rows, fields):
     """The history split into narrower tables, {name: (rows, {history column: table column})}.
     Names are numbered so the MLflow Artifacts tab lists them in this order. Every history column
@@ -553,7 +620,7 @@ def history_tables(rows, fields):
     tables["default_threshold"] = (rows, {**first, **same(
         "recording", "recall", *[f"recall_{kw}" for kw in sr.KEYWORDS], "fa_per_hour",
         *[f"fa_per_hour_{kind}" for kind in KINDS], "false_accepts", *[f"false_accepts_{kind}" for kind in KINDS],
-        "substitutions", "duplicates", "ignored", "hits", "keyword_spans", "negative_min",
+        "substitutions", "duplicates", "ignored", "hits", "keyword_spans", "close_keywords", "negative_min",
         *[f"negative_min_{kind}" for kind in KINDS], "duration_min")})
     if f"recall_{PUBLIC_SOURCES[0]}" in fields:
         tables["default_threshold_by_source"] = (rows, {**first, **same(
@@ -570,25 +637,50 @@ def history_tables(rows, fields):
         columns.update({f"fa_events{at}_{kw}": f"fa_events_{kw}" for kw in sr.KEYWORDS})
         tables[f"budget_{budget}fa"] = (scored, columns)
     tables["run_settings"] = (rows, {**first, **same(
-        "recording", "run_type", "threshold", "avg_s", "suppress_s", "stride_s", "tolerance_s",
+        "recording", "run_type", "threshold", "avg_s", "suppress_s", "stride_s", "tolerance_s", "close_keyword_s",
         "model_path", "model_sha256", "notes", "mlflow_run_id")})
+    # Public: each budget's threshold per source. After run_settings, so the tables above keep the
+    # numbers they had before these were added: a table name means the same table in every run
+    if f"recall_at_{FA_BUDGETS[0]}fa_{SPEECH_SOURCES[0]}" in fields:
+        for budget in FA_BUDGETS:
+            at = f"_at_{budget}fa"
+            columns = {**first, f"threshold{at}": "threshold"}
+            for src in PUBLIC_SOURCES:
+                if src in SPEECH_SOURCES:
+                    columns[f"recall{at}_{src}"] = f"recall_{src}"
+                columns.update({f"fa_per_hour{at}_{src}": f"fa_per_hour_{src}", f"fa_events{at}_{src}": f"fa_events_{src}"})
+            tables[f"budget_{budget}fa_by_source"] = (scored, columns)
     return {f"{n}_{name}": table for n, (name, table) in enumerate(tables.items(), 1)}
 
 
 def log_history_table(run_id, prefix, rows, fields):
     """The split's whole history, rows as written to the CSV, as MLflow tables in
     reports/<prefix>_history/ (history_tables()): sortable and filterable in the run's Artifacts
-    tab. Numbers are numbers, so they sort as numbers; empty cells are empty."""
+    tab. Numbers are numbers, so they sort as numbers; empty cells are empty.
+    Written the way mlflow.log_table() writes a table, but replacing it: log_table() appends to a
+    table the run already has, so scoring into a run again (a notebook re-run, a rescore) would
+    pile up copies of the history."""
     import mlflow
     import pandas as pd
-    for name, (table_rows, columns) in history_tables(rows, fields).items():
-        table = pd.DataFrame([{new: r.get(old, "") for old, new in columns.items()} for r in table_rows],
-                             columns=list(columns.values()))
-        for old, new in columns.items():
-            if old not in HISTORY_TEXT_FIELDS:
-                table[new] = pd.to_numeric(table[new].replace("", None), errors="coerce")
-        table = table.astype(object).where(table.notna(), None)
-        mlflow.log_table(table, artifact_file=f"reports/{prefix}_history/{name}.json", run_id=run_id)
+    from mlflow.utils.mlflow_tags import MLFLOW_LOGGED_ARTIFACTS
+    client = mlflow.MlflowClient()
+    folder = f"reports/{prefix}_history"
+    logged = json.loads(client.get_run(run_id).data.tags.get(MLFLOW_LOGGED_ARTIFACTS, "[]"))
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        for name, (table_rows, columns) in history_tables(rows, fields).items():
+            table = pd.DataFrame([{new: r.get(old, "") for old, new in columns.items()} for r in table_rows],
+                                 columns=list(columns.values()))
+            for old, new in columns.items():
+                if old not in HISTORY_TEXT_FIELDS:
+                    table[new] = pd.to_numeric(table[new].replace("", None), errors="coerce")
+            table = table.astype(object).where(table.notna(), None)
+            path = os.path.join(tmp_dir, f"{name}.json")
+            table.to_json(path, orient="split", index=False, date_format="iso")   # as log_table()
+            client.log_artifact(run_id, path, folder)
+            entry = {"path": f"{folder}/{name}.json", "type": "table"}   # the UI shows it as a table
+            if entry not in logged:
+                logged.append(entry)
+    client.set_tag(run_id, MLFLOW_LOGGED_ARTIFACTS, json.dumps(logged))
 
 
 def print_budgets(row, split):
@@ -615,6 +707,15 @@ def print_budgets(row, split):
                         for kind in KINDS if row.get(f"fa_per_hour_at_{budget}fa_{kind}", "") != "")
         print(f"    {budget:4d}/hour  {total} at {threshold:g}, {row[f'fa_per_hour_at_{budget}fa']:5.1f} FA/hour "
               f"({events}{mark} FA{kinds})  |  " + "  ".join(cells))
+        by_source = []
+        for src in PUBLIC_SOURCES:
+            if row.get(f"fa_per_hour_at_{budget}fa_{src}", "") == "":
+                continue
+            src_recall = row.get(f"recall_at_{budget}fa_{src}", "")
+            by_source.append(f"{src} " + (f"recall {100 * src_recall:.0f}% " if src_recall != "" else "")
+                             + f"{row[f'fa_per_hour_at_{budget}fa_{src}']:.1f} FA/hour")
+        if by_source:
+            print("               by source: " + ", ".join(by_source))
     if few:
         print(f"    * fewer than {FEW_EVENTS} false accepts behind this rate: too few to rely on")
 
@@ -638,6 +739,9 @@ def parse_args():
     parser.add_argument("--suppress", type=float, default=DEFAULT_SUPPRESS_S,
                         help=f"suppression time, s (default: {DEFAULT_SUPPRESS_S})")
     parser.add_argument("--tolerance", type=float, help="match tolerance after a span, s (default: 1.0 + avg)")
+    parser.add_argument("--close", type=float,
+                        help="keywords starting less than this long after the last scored one aren't scored, s "
+                             "(default: --suppress; 0 scores every keyword)")
     parser.add_argument("--jobs", type=int, default=DEFAULT_JOBS,
                         help=f"recordings run through the model at once (default: {DEFAULT_JOBS})")
     parser.add_argument("--notes", default="", help="free text stored with the snapshot")
@@ -650,13 +754,14 @@ def parse_args():
 
 def snapshot_eval(version, model_path, dataset="board", split="val", stride_s=DEFAULT_STRIDE_S,
                   avg_s=DEFAULT_AVG_S, threshold=DEFAULT_THRESHOLD, suppress_s=DEFAULT_SUPPRESS_S,
-                  tolerance_s=None, notes="", eval_dir=None, history_path=None, replace=False,
-                  jobs=DEFAULT_JOBS, mlflow_run_id=None):
+                  tolerance_s=None, close_keyword_s=None, notes="", eval_dir=None, history_path=None,
+                  replace=False, jobs=DEFAULT_JOBS, mlflow_run_id=None):
     """Scores model_path on every labelled recording of one split, writes the summary row to
     the split's history CSV and logs it to MLflow (into mlflow_run_id if given, else a new
     standalone eval run).
 
-    Same options as the command line; tolerance_s defaults to the window length + avg_s.
+    Same options as the command line; tolerance_s defaults to the window length + avg_s,
+    close_keyword_s to suppress_s.
     Returns the summary row as written to the CSV, or None if the split has no recordings
     (nothing is written). Raises SnapshotError if the snapshot already exists (board,
     unless replace), the model doesn't match mlflow_run_id, or a model run fails.
@@ -675,6 +780,8 @@ def snapshot_eval(version, model_path, dataset="board", split="val", stride_s=DE
     prefix = f"{dataset}_{split}"
     if tolerance_s is None:
         tolerance_s = sr.WINDOW_LEN_S + avg_s
+    if close_keyword_s is None:
+        close_keyword_s = suppress_s
     if not model_path.exists():
         raise SnapshotError(f"model {model_path} not found")
 
@@ -689,7 +796,8 @@ def snapshot_eval(version, model_path, dataset="board", split="val", stride_s=DE
     eval_tracking.init_mlflow()
     if mlflow_run_id:
         import mlflow
-        run_sha = mlflow.MlflowClient().get_run(mlflow_run_id).data.tags.get("int8_tflite_sha256", "")
+        run_tags = mlflow.MlflowClient().get_run(mlflow_run_id).data.tags
+        run_sha = run_tags.get("int8_tflite_sha256", "")
         if run_sha != model_sha:
             raise SnapshotError(f"MLflow run {mlflow_run_id} logged an int8 model with sha256 "
                                 f"{run_sha[:12] or '(none)'}, but {model_path} has {model_sha[:12]}")
@@ -704,6 +812,7 @@ def snapshot_eval(version, model_path, dataset="board", split="val", stride_s=DE
         "threshold": threshold,
         "suppress_s": suppress_s,
         "tolerance_s": tolerance_s,
+        "close_keyword_s": close_keyword_s,
         "notes": notes,
     }, fields)
 
@@ -720,9 +829,13 @@ def snapshot_eval(version, model_path, dataset="board", split="val", stride_s=DE
     truths = {wav: update_truth(wav) for wav in recordings}
     with concurrent.futures.ThreadPoolExecutor(max(1, jobs)) as pool_ex:
         results = dict(zip(recordings, pool_ex.map(lambda w: run_model(model_path, w, stride_s), recordings)))
+    # Which model's results the split dir now holds (public_reel.py builds reels from them)
+    (eval_dir / public_reel.STAMP_NAME).write_text(json.dumps({
+        "model_version": version, "model_path": snapshot["model_path"], "model_sha256": model_sha,
+        "stride_s": stride_s, "timestamp": snapshot["timestamp"]}, indent=1) + "\n")
     per_recording, loaded = [], []
     for wav in recordings:
-        loaded.append(sr.load_recording(results[wav], truths[wav], avg_s))
+        loaded.append(sr.load_recording(results[wav], truths[wav], avg_s, close_keyword_s))
         counts = score_recording(loaded[-1], threshold, suppress_s, tolerance_s)
         per_recording.append({"recording": wav.name, **counts})
         row = finish_row(counts)
@@ -761,12 +874,13 @@ def snapshot_eval(version, model_path, dataset="board", split="val", stride_s=DE
             kind_sweeps, sweep = None, sr.keyword_curve(loaded, suppress_s, tolerance_s)
         chosen = choose_thresholds(sweep, all_row)
         curve = curve_rows(sweep, all_row, kind_sweeps)
-    all_row.update(budget_columns(loaded, chosen, all_row, suppress_s, tolerance_s, kinds))
+    all_row.update(budget_columns(loaded, chosen, all_row, suppress_s, tolerance_s, kinds,
+                                  source_indices(recordings) if per_source else None))
 
     # MLflow: into the training run (notebook) or a new standalone eval run
     settings = {k: snapshot[k] for k in SETTINGS}
     if mlflow_run_id:
-        run_id, run_type = mlflow_run_id, RUN_TYPE_TRAINING
+        run_id, run_type = mlflow_run_id, run_tags.get(eval_tracking.RUN_TYPE_TAG, RUN_TYPE_TRAINING)
     else:
         run_id = eval_tracking.start_eval_run(version, dataset, split, {
             **settings, "model_path": snapshot["model_path"], "model_sha256": model_sha, "eval_dir": display_path(eval_dir)})
@@ -783,15 +897,23 @@ def snapshot_eval(version, model_path, dataset="board", split="val", stride_s=DE
     log_to_mlflow(run_id, prefix, {**all_row, "timestamp": snapshot["timestamp"]}, sources, per_recording, settings,
                   curve, f"{version} on {prefix}")
     log_history_table(run_id, prefix, history, fields)
+    reel = None
+    if per_source and split != TEST_SPLIT:
+        reel = log_reel(run_id, version, snapshot, recordings, loaded, chosen, threshold, suppress_s, tolerance_s,
+                        avg_s, close_keyword_s, eval_dir, split)
     if not mlflow_run_id:
         import mlflow
         mlflow.MlflowClient().set_terminated(run_id)
     write_history(history_path, history, fields)
 
     print(f"\n{version} on {prefix} ({len(recordings)} recording{'s' if len(recordings) != 1 else ''}, avg {avg_s}s, "
-          f"threshold {threshold}, suppress {suppress_s}s):")
+          f"threshold {threshold}, suppress {suppress_s}s, close {close_keyword_s}s):")
     print(f"  recall {all_row['hits']}/{all_row['keyword_spans']} ({100 * all_row['recall']:.0f}%)  "
           + "  ".join(f"{kw} {100 * all_row[f'recall_{kw}']:.0f}%" for kw in sr.KEYWORDS))
+    if all_row["close_keywords"]:
+        by_source = ", ".join(f"{src} {r['close_keywords']}" for src, r in sources.items() if r["close_keywords"])
+        print(f"  {all_row['close_keywords']} close keywords not scored (within {close_keyword_s:g}s of the one before"
+              + (f": {by_source})" if by_source else ")"))
     print(f"  false accepts {all_row['false_accepts']} in {all_row['negative_min']:.1f} min "
           f"= {all_row['fa_per_min']:.2f}/min ({all_row['fa_per_hour']:.0f}/hour)")
     for kind in KINDS:
@@ -802,6 +924,9 @@ def snapshot_eval(version, model_path, dataset="board", split="val", stride_s=DE
         recall = f"recall {100 * r['recall']:3.0f}% of {r['keyword_spans']:4d}, " if r["keyword_spans"] else " " * 22
         print(f"    {src:6s} {recall}{r['fa_per_hour']:6.1f} FA/hour over {r['negative_min']:.0f} min")
     print_budgets(all_row, split)
+    if reel:
+        print(f"  Reel: {reel['reel_minutes']:.1f} min, {reel['segments']} segments at threshold {reel['threshold']:g} "
+              f"in the run's reel/ (python EvalScripts/view_results.py --public {version})")
     print(f"  MLflow: {run_type} run {run_id}")
     if previous:
         print("\nPrevious snapshots (recordings may differ between snapshots):")
@@ -818,7 +943,7 @@ def main():
     try:
         snapshot_eval(args.version, args.model, dataset=args.dataset, split=args.split, stride_s=args.stride,
                       avg_s=args.avg, threshold=args.threshold, suppress_s=args.suppress,
-                      tolerance_s=args.tolerance, notes=args.notes, eval_dir=args.eval_dir,
+                      tolerance_s=args.tolerance, close_keyword_s=args.close, notes=args.notes, eval_dir=args.eval_dir,
                       history_path=args.history, replace=args.replace, jobs=args.jobs)
     except SnapshotError as e:
         sys.exit(str(e))

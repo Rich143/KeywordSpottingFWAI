@@ -117,7 +117,9 @@ and host-tested but not yet called on target; inference is initialised but not r
   `dataset_noise/`; WAVs are gitignored (rebuild, deterministic). Speakers and noise groups (artist, recorder, environment,
   home) are split 50/25/25 train/val/test in `splits.csv`: only `split = train` groups may ever be trained on. Noise groups
   keep their split once assigned. `train/` is built the same way, but only for the notebook's training clips: it's never
-  scored (`snapshot_eval.py` refuses it). A split's index seeds its picks: add new splits at the end of `SPLITS`
+  scored (`snapshot_eval.py` refuses it). A split's index seeds its picks: add new splits at the end of `SPLITS`.
+  To hear a model on it: `view_results.py --public <ver>` plays a ~5 min reel (hits, misses, false accepts with the words
+  spoken, quiet stretches, from every source, at val's 100 FA/hour threshold) that every public val snapshot logs to MLflow
 - **Scoring** (`snapshot_eval.py -v <ver> -m <model> --dataset board|public --split val|test --jobs 6`): sliding-window
   recall + false accepts/hour over a split → one summary row in `<split dir>/eval_history.csv` (board: one per run;
   public: one per model version, with per-source columns and false accepts/hour on speech and on noise apart:
@@ -126,9 +128,14 @@ and host-tested but not yet called on target; inference is initialised but not r
   (`run_type = training`); as a script it creates a `run_type = eval` MLflow run nested under the version's training run.
   Rows also have recall at false accept budgets (`recall_at_300fa`/`100`/`30`; `FA_BUDGETS` = FA/hour for the device, all
   keywords together): the main model comparison. One threshold shared by all keywords, chosen per budget on val only;
-  test reuses it (score val first). Add budgets rather than replacing them: each has history columns.
+  test reuses it (score val first). Add budgets rather than replacing them: each has history columns. Close keywords: a
+  keyword starting < `close_keyword_s` (default = `suppress_s`, 1.5 s) after the start of the last scored one isn't scored
+  (matched as `ignore`; `score_results.close_keywords()`), since suppression lets only one through. Public rows also
+  break each budget down by source (`recall_at_100fa_ls`: hits / spans pooled over keywords; `fa_per_hour_at_100fa_musan`).
   Every snapshot also logs the split's whole history as MLflow tables (`reports/<dataset>_<split>_history/`: default
-  threshold, by source, one per budget, run settings)
+  threshold, by source, one per budget, run settings, then public's per budget by source; new tables go after the existing
+  ones so a table name keeps its meaning across runs). When eval sets change, an older model gets a `run_type = rescore`
+  run scored on the newer data under the newer metric names (`v10 rescored` vs `v11`; see `HostSW/mlflow/README.md`)
 
 ## Host Software (`HostSW/`)
 - Notebooks are in `Notebooks/`, eval scripts in `EvalScripts/`. Both use paths relative to `HostSW/`:
@@ -157,10 +164,14 @@ and host-tested but not yet called on target; inference is initialised but not r
   - `run_model_on_wav.py`: sliding 1 s window over a WAV → C preprocessing dylib → quantise → tflite →
     per-window CSV. Its `AudioPreprocessor` is a copy of the notebook's; keep them in sync
   - `make_test_wav.py`: stitches random Speech Commands clips into a WAV + `<stem>_truth.csv`
-  - `view_results.py`: plays the WAV with the model output animated in sync (matplotlib, sounddevice)
+  - `view_results.py`: plays the WAV with the model output animated in sync (matplotlib, sounddevice). `--public <ver>`
+    plays that version's public val reel; ↑/↓ jump between its segments
+  - `public_reel.py`: builds a public val listening reel from a model's per-window results (`snapshot_eval.py` logs one per
+    public val snapshot to the run's `reel/`; by hand only from the split dir's results, `results_model.json` says whose).
+    Keyword segments in proportion to each source's recall, false accepts at random, segment labels in `_segments.csv/.txt`
   - `audacity_labels_to_truth.py`: Audacity label export ↔ `<stem>_truth.csv`
   - `score_results.py`: smoothing + threshold + suppression (`detect()`, or `keyword_curve()` for a threshold sweep) over a results CSV, matched
-    against truth → recall and false accepts/min, `<stem>_detections.csv` for the viewer
+    against truth (close keywords not scored, `--close`) → recall and false accepts/min, `<stem>_detections.csv` for the viewer
   - `eval_wav.py`: run model → score → view on one WAV
   - `snapshot_eval.py`: scores a model on one split of the board or public eval set → that split's `eval_history.csv` + MLflow
   - `eval_tracking.py`: MLflow store / experiment setup shared with the notebook, standalone eval runs

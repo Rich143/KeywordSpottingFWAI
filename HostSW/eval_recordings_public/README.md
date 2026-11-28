@@ -395,6 +395,12 @@ python EvalScripts/snapshot_eval.py -v v10 -m tflite_models/kws_v10_int8_softmax
 Each row has:
 - **Pooled results:** recall (overall and per keyword) and false accepts per hour, from the same
   scoring as the board set.
+- **Close keywords:** a keyword starting less than `close_keyword_s` (the suppression time, 1.5 s)
+  after the start of the last scored one isn't scored, because suppression lets the device detect
+  only one of the two. It's matched like an `ignore` span: neither a hit nor a miss, and a detection
+  on it isn't a false accept. Only the first keyword counts. `close_keywords` says how many were
+  left out (val: 21, nearly all LibriSpeech "backward and forward"), and `keyword_spans` doesn't
+  include them. Rows from before 2026-11-28 have `close_keyword_s` empty: they scored every keyword.
 - **Speech and noise apart:** `fa_per_hour_speech` / `fa_per_hour_noise`, with `false_accepts_…`
   and `negative_min_…`. Speech is LibriSpeech, AMI and SWC; noise is MUSAN, DEMAND and Sounds of
   Home. Each rate is over its own hours, so the overall rate lies between them.
